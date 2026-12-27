@@ -2,7 +2,6 @@ package ds.assignment.tom;
 
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.InetAddress;
@@ -33,8 +32,8 @@ import java.util.concurrent.PriorityBlockingQueue;
 public class Peer {
     static final int DEFAULT_PORT = 8000;
     private static final int CONNECT_TIMEOUT_MS = 1000;
-    private static final int MESSAGE_RATE_PER_MIN = 60;  // Default: 1 message per second
-    private static final int MAX_CLOCK_DRIFT = 100;  // Maximum allowed future timestamp drift
+    private static final int MESSAGE_RATE_PER_MIN = 60;
+    private static final int MAX_CLOCK_DRIFT = 100;  // how far ahead of our clock a timestamp may be
 
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
 
@@ -52,12 +51,11 @@ public class Peer {
     private String evil;          // demo only: "past" or "future" makes this peer cheat
     private int lastTimestamp;
 
-    // Malicious peer detection: track highest timestamp seen from each peer
+    // Malicious peer detection: highest timestamp accepted from each peer.
     private final Map<String, Integer> peerMaxTimestamps;
     // Message accepted for each "sender:timestamp", to tell a retransmission of the
-    // same message from a different message that reuses the timestamp
+    // same message from a different message that reuses the timestamp.
     private final Map<String, String> seenTimestamps;
-    // Blacklist of detected malicious peers
     private final Set<String> blacklistedPeers;
 
     private static class Message implements Comparable<Message> {
@@ -84,19 +82,6 @@ public class Peer {
         String getKey() {
             return senderId + ":" + messageId;
         }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof Message)) return false;
-            Message m = (Message) o;
-            return timestamp == m.timestamp && senderId.equals(m.senderId) && messageId == m.messageId;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(timestamp, senderId, messageId);
-        }
     }
 
     public Peer(String name, int port, List<InetSocketAddress> peers, int messageRatePerMin) {
@@ -115,36 +100,12 @@ public class Peer {
     }
 
     private List<String> loadDictionary() {
-        List<String> words = new ArrayList<>();
         try {
-            // Try to load from resources folder first
-            java.nio.file.Path path = Paths.get("resources/words.txt");
-            if (Files.exists(path)) {
-                words = Files.readAllLines(path);
-            } else {
-                // Fallback: try to load from classpath
-                InputStream is = getClass().getClassLoader().getResourceAsStream("words.txt");
-                if (is != null) {
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(is))) {
-                        String line;
-                        while ((line = br.readLine()) != null) {
-                            words.add(line.trim());
-                        }
-                    }
-                }
-            }
-
-            if (words.isEmpty()) {
-                log("WARNING: Dictionary not found, using fallback words");
-                // Fallback to a small list if dictionary file is not found
-                words = Arrays.asList("hello", "world", "distributed", "systems", "consensus",
-                                     "multicast", "lamport", "clock", "message", "network");
-            }
+            return Files.readAllLines(Paths.get("resources/words.txt"));
         } catch (IOException e) {
-            log("ERROR loading dictionary: " + e.getMessage());
-            words = Arrays.asList("hello", "world", "distributed", "systems", "consensus");
+            log("cannot read resources/words.txt, using a few built-in words");
+            return List.of("hello", "world", "distributed", "systems", "multicast", "lamport", "clock");
         }
-        return words;
     }
 
     public static void main(String[] args) throws Exception {
@@ -187,22 +148,13 @@ public class Peer {
     }
 
     private void run() throws Exception {
-        // Register this peer's address for acknowledgments
-
-        // Start listener thread
         new Thread(this::listener).start();
         log("listening on port " + port);
 
-        // Connect to all known peers
-        Thread.sleep(500);  // Give time for all peers to start
+        // Lets the other peers start; messages to a peer that is still down are retried anyway.
+        Thread.sleep(1500);
 
-        // Wait for peer connections to establish
-        Thread.sleep(1000);
-
-        // Start message generator thread
         new Thread(this::generateMessages).start();
-
-        // Start delivery thread
         deliveryLoop();
     }
 
@@ -241,14 +193,13 @@ public class Peer {
                     String senderId = parts[1];
                     int messageId = Integer.parseInt(parts[2]);
                     String ackFrom = parts[3];
-                    String key = senderId + ":" + messageId;
 
                     ack(senderId + ":" + messageId, ackFrom);
                     out.println("OK");
                 }
             }
         } catch (IOException e) {
-            // Connection closed
+            // The sender closed the connection; it retries if it got no reply.
         }
     }
 
@@ -265,7 +216,7 @@ public class Peer {
             return "OK";
         }
         if (!validateMessage(msg)) {
-            log("⚠️  MALICIOUS: rejected message from " + msg.senderId + " [" + msg.timestamp + "]");
+            log("MALICIOUS: rejected message from " + msg.senderId + " [" + msg.timestamp + "]");
             return "REJECT " + msg.senderId + " " + msg.messageId;
         }
 
@@ -295,28 +246,25 @@ public class Peer {
         int timestamp = msg.timestamp;
         String senderId = msg.senderId;
 
-        // Check if peer is already blacklisted
         if (blacklistedPeers.contains(senderId)) {
             return false;
         }
 
-        // Create unique key for this (timestamp, sender) pair
         String timestampKey = senderId + ":" + timestamp;
 
         // (a) Detect "rewriting history": same timestamp on two different messages
         if (seenTimestamps.containsKey(timestampKey)) {
-            log("🚨 MALICIOUS BEHAVIOR DETECTED: " + senderId +
+            log("MALICIOUS BEHAVIOR DETECTED: " + senderId +
                 " reusing timestamp " + timestamp + " (rewriting history)");
             blacklistedPeers.add(senderId);
             return false;
         }
 
-        // Get the highest timestamp we've seen from this peer
         Integer maxTimestamp = peerMaxTimestamps.get(senderId);
 
         if (maxTimestamp != null && timestamp < maxTimestamp) {
             // (a) Detect "rewriting history": timestamp going backwards
-            log("🚨 MALICIOUS BEHAVIOR DETECTED: " + senderId +
+            log("MALICIOUS BEHAVIOR DETECTED: " + senderId +
                 " sent timestamp " + timestamp + " after sending " + maxTimestamp +
                 " (going backwards in time)");
             blacklistedPeers.add(senderId);
@@ -325,30 +273,28 @@ public class Peer {
 
         // (b) Detect "writing in the future": timestamp too far ahead
         if (timestamp > lamportClock + MAX_CLOCK_DRIFT) {
-            log("🚨 MALICIOUS BEHAVIOR DETECTED: " + senderId +
+            log("MALICIOUS BEHAVIOR DETECTED: " + senderId +
                 " sent timestamp " + timestamp + " when current clock is " + lamportClock +
                 " (writing too far in the future)");
             blacklistedPeers.add(senderId);
             return false;
         }
 
-        // Message is valid - record the timestamp
         seenTimestamps.put(timestampKey, msg.messageId + " " + msg.content);
-        peerMaxTimestamps.put(senderId, Math.max(maxTimestamp != null ? maxTimestamp : 0, timestamp));
+        peerMaxTimestamps.put(senderId, timestamp);
 
         return true;
     }
 
     private void generateMessages() {
         try {
-            // Calculate delay between messages (Poisson process)
+            // Poisson process: the gaps between messages are exponential.
             double lambda = messageRatePerMin / 60.0;  // messages per second
 
             while (true) {
                 double delay = -Math.log(1 - random.nextDouble()) / lambda * 1000;  // milliseconds
                 Thread.sleep((long) delay);
 
-                // Generate and multicast a new message with a random word from dictionary
                 String randomWord = dictionary.get(random.nextInt(dictionary.size()));
                 multicastMessage(randomWord);
             }
@@ -382,7 +328,7 @@ public class Peer {
 
     private void deliveryLoop() throws InterruptedException {
         while (true) {
-            Thread.sleep(100);  // Check delivery conditions periodically
+            Thread.sleep(100);
 
             Message msg;
             while ((msg = messageQueue.peek()) != null && canDeliver(msg)) {
@@ -392,23 +338,9 @@ public class Peer {
         }
     }
 
+    /** msg is the head of the queue, so it only has to be acknowledged by every peer, us included. */
     private boolean canDeliver(Message msg) {
-        // A message can be delivered if:
-        // 1. We have ACKs from all known peers (including ourselves)
-        // 2. It is the smallest message in the queue (already at head due to priority queue)
-
-        if (acks.getOrDefault(msg.getKey(), Set.of()).size() < peers.size() + 1) {
-            return false;
-        }
-
-        // Check if any message with smaller timestamp exists
-        for (Message other : messageQueue) {
-            if (other != msg && other.compareTo(msg) < 0) {
-                return false;
-            }
-        }
-
-        return true;
+        return acks.getOrDefault(msg.getKey(), Set.of()).size() == peers.size() + 1;
     }
 
     private void deliverMessage(Message msg) {
