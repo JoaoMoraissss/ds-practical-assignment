@@ -54,8 +54,9 @@ public class Peer {
 
     // Malicious peer detection: track highest timestamp seen from each peer
     private final Map<String, Integer> peerMaxTimestamps;
-    // Track (timestamp, senderId) pairs to detect timestamp reuse
-    private final Set<String> seenTimestamps;
+    // Message accepted for each "sender:timestamp", to tell a retransmission of the
+    // same message from a different message that reuses the timestamp
+    private final Map<String, String> seenTimestamps;
     // Blacklist of detected malicious peers
     private final Set<String> blacklistedPeers;
 
@@ -109,7 +110,7 @@ public class Peer {
         this.messageRatePerMin = messageRatePerMin;
         this.dictionary = loadDictionary();
         this.peerMaxTimestamps = new ConcurrentHashMap<>();
-        this.seenTimestamps = ConcurrentHashMap.newKeySet();
+        this.seenTimestamps = new ConcurrentHashMap<>();
         this.blacklistedPeers = ConcurrentHashMap.newKeySet();
     }
 
@@ -233,26 +234,7 @@ public class Peer {
                     int messageId = Integer.parseInt(parts[3]);
                     String content = parts.length > 4 ? parts[4] : "";
 
-                    // Validate message for malicious behavior
-                    if (!validateMessage(timestamp, senderId)) {
-                        log("⚠️  MALICIOUS: rejected message from " + senderId + " [" + timestamp + "]");
-                        out.println("REJECT " + senderId + " " + messageId);
-                        continue;
-                    }
-
-                    synchronized (this) {
-                        lamportClock = Math.max(lamportClock, timestamp) + 1;
-                    }
-
-                    Message msg = new Message(timestamp, senderId, messageId, content);
-                    ack(msg.getKey(), senderId);
-                    ack(msg.getKey(), name);
-                    messageQueue.offer(msg);
-                    log("received message [" + timestamp + ", " + senderId + ":" + messageId + "] \"" + content + "\"");
-
-                    // Send ACK back
-                    sendToAll("ACK " + senderId + " " + messageId + " " + name);
-                    out.println("OK");
+                    out.println(receiveMessage(new Message(timestamp, senderId, messageId, content)));
 
                 } else if (messageType.equals("ACK")) {
                     // ACK <senderId> <messageId> <ackFrom>
@@ -271,13 +253,48 @@ public class Peer {
     }
 
     /**
+     * Handles a multicast message and returns the reply for its sender.
+     *
+     * A sender that gets no reply in time sends the message again, so the same
+     * message can arrive more than once; the copies are ignored. This runs as a
+     * single step, so that a copy is only confirmed once the original is queued.
+     */
+    private synchronized String receiveMessage(Message msg) {
+        if (isRetransmission(msg)) {
+            log("ignoring retransmission of [" + msg.timestamp + ", " + msg.getKey() + "]");
+            return "OK";
+        }
+        if (!validateMessage(msg)) {
+            log("⚠️  MALICIOUS: rejected message from " + msg.senderId + " [" + msg.timestamp + "]");
+            return "REJECT " + msg.senderId + " " + msg.messageId;
+        }
+
+        lamportClock = Math.max(lamportClock, msg.timestamp) + 1;
+        ack(msg.getKey(), msg.senderId);
+        ack(msg.getKey(), name);
+        messageQueue.offer(msg);
+        log("received message [" + msg.timestamp + ", " + msg.getKey() + "] \"" + msg.content + "\"");
+
+        sendToAll("ACK " + msg.senderId + " " + msg.messageId + " " + name);
+        return "OK";
+    }
+
+    /** True if this exact message (same sender, timestamp, id and word) was already accepted. */
+    private boolean isRetransmission(Message msg) {
+        return (msg.messageId + " " + msg.content).equals(seenTimestamps.get(msg.senderId + ":" + msg.timestamp));
+    }
+
+    /**
      * Validates a message to detect malicious peer behavior:
      * (a) "Rewriting history": using a timestamp already seen from this peer
      * (b) "Writing in the future": using a timestamp too far ahead of current clock
      *
      * @return true if message is valid, false if malicious behavior detected
      */
-    private synchronized boolean validateMessage(int timestamp, String senderId) {
+    private synchronized boolean validateMessage(Message msg) {
+        int timestamp = msg.timestamp;
+        String senderId = msg.senderId;
+
         // Check if peer is already blacklisted
         if (blacklistedPeers.contains(senderId)) {
             return false;
@@ -286,8 +303,8 @@ public class Peer {
         // Create unique key for this (timestamp, sender) pair
         String timestampKey = senderId + ":" + timestamp;
 
-        // (a) Detect "rewriting history": same timestamp used twice by same peer
-        if (seenTimestamps.contains(timestampKey)) {
+        // (a) Detect "rewriting history": same timestamp on two different messages
+        if (seenTimestamps.containsKey(timestampKey)) {
             log("🚨 MALICIOUS BEHAVIOR DETECTED: " + senderId +
                 " reusing timestamp " + timestamp + " (rewriting history)");
             blacklistedPeers.add(senderId);
@@ -316,7 +333,7 @@ public class Peer {
         }
 
         // Message is valid - record the timestamp
-        seenTimestamps.add(timestampKey);
+        seenTimestamps.put(timestampKey, msg.messageId + " " + msg.content);
         peerMaxTimestamps.put(senderId, Math.max(maxTimestamp != null ? maxTimestamp : 0, timestamp));
 
         return true;

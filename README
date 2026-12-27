@@ -1,6 +1,10 @@
 Distributed Systems 2026/27 - Practical Assignment
 ===================================================
 
+Authors:
+  João Morais     up202307077
+  Rodrigo Mendes  up202308366
+
 Plain Java (JDK 11 or newer), no external dependencies.
 
 Layout
@@ -196,7 +200,9 @@ Every peer checks the timestamps it receives from each sender:
   (a) Rewriting history: since channels are FIFO and clocks only grow, the
       timestamps of an honest sender are strictly increasing. A message that
       reuses a timestamp already seen from that sender, or is lower than one,
-      is rejected.
+      is rejected. A sender that gets no reply within 1 s sends the message
+      again, so an exact copy of an accepted message (same timestamp, id and
+      word) is not cheating: it is simply ignored.
 
   (b) Writing in the future: a timestamp more than 100 ahead of the receiver's
       own clock cannot come from an honest peer (all clocks advance together
